@@ -14,6 +14,7 @@ function Uploadexcel() {
   const [uploadedColumns, setUploadedColumns] = useState([]);
   const [uploadedRows, setUploadedRows] = useState([]);
   const [statusSummary, setStatusSummary] = useState({});
+  const [slaViolatedCount, setSlaViolatedCount] = useState(0);
   const [month, setMonth] = useState('');
   const [year, setYear] = useState('');
   const navigate = useNavigate();
@@ -23,41 +24,20 @@ function Uploadexcel() {
   };
 
   const calculateSLA = (dueBy, resolvedDate) => {
-    if (!dueBy || !resolvedDate) return '-';
-
+    if (!dueBy || !resolvedDate) return false;
     try {
       const dueDate = new Date(dueBy);
       const resolved = new Date(resolvedDate);
-
-      if (isNaN(dueDate.getTime()) || isNaN(resolved.getTime())) return '-';
-
-      const diffMs = resolved - dueDate;
-
-      if (diffMs < 0) return 'N/A';
-
-      const totalMinutes = Math.floor(diffMs / (1000 * 60));
-      const days = Math.floor(totalMinutes / (60 * 24));
-      const remainingMinutes = totalMinutes % (60 * 24);
-      const hours = Math.floor(remainingMinutes / 60);
-      const minutes = remainingMinutes % 60;
-
-      const dayPart = days > 0 ? `${days} days ` : '';
-      const timePart = `${hours.toString().padStart(2, '0')}:${minutes.toString().padStart(2, '0')} hrs`;
-
-      return `delayed by ${dayPart}${timePart}`;
+      if (isNaN(dueDate.getTime()) || isNaN(resolved.getTime())) return false;
+      return resolved > dueDate; // SLA violated if resolved after due date
     } catch (e) {
-      return '-';
+      return false;
     }
   };
 
-  // Function to convert Excel serial number to date
   const convertExcelDate = (excelDate) => {
     if (!excelDate || excelDate === '') return '';
-    
-    // Check if it's an Excel serial number (numeric)
     if (typeof excelDate === 'number' && excelDate > 1) {
-      // Excel dates are number of days since 1900-01-01
-      // Convert to milliseconds and create Date object
       const milliseconds = (excelDate - 25569) * 24 * 60 * 60 * 1000;
       const date = new Date(milliseconds);
       return date.toLocaleDateString('en-US', {
@@ -66,8 +46,6 @@ function Uploadexcel() {
         day: '2-digit'
       });
     }
-    
-    // If it's already a string or other format, return as is
     return excelDate;
   };
 
@@ -91,44 +69,52 @@ function Uploadexcel() {
         const dueBy = row['DueBy Date'];
         const resolvedDate = row['Resolved Date'];
         
-        // Convert all potential date columns
+        // First convert all values
         const convertedRow = {};
         Object.keys(row).forEach(key => {
           const value = row[key];
-          // Check if the column name contains 'date' or 'Date' (case insensitive)
           if (key.toLowerCase().includes('date')) {
             convertedRow[key] = convertExcelDate(value);
           } else {
             convertedRow[key] = value;
           }
         });
+
+        // Check if there's an existing SLA violation value
+        if (row['Is SLA Violated'] !== undefined) {
+          // Preserve the existing value, ensuring it stays as a string
+          const existingValue = String(row['Is SLA Violated']).toLowerCase();
+          convertedRow['Is SLA Violated'] = existingValue === 'true' ? 'true' : 'false';
+        } else {
+          // Only calculate new SLA violation for rows without existing value
+          const isSLAViolated = calculateSLA(dueBy, resolvedDate);
+          convertedRow['Is SLA Violated'] = isSLAViolated ? 'true' : 'false';
+        }
         
-        return {
-          ...convertedRow,
-          'SLA': calculateSLA(convertedRow['DueBy Date'], convertedRow['Resolved Date']),
-        };
+        return convertedRow;
       });
 
-      const delayedCount = processedRows.filter(row => row['SLA'] && row['SLA'].includes('delayed by')).length;
-
-      const columns = Array.from(new Set(processedRows.flatMap(row => Object.keys(row)))).filter(col => col !== 'DueBy Date' && col !== 'Resolved Date');
+      const columns = Array.from(new Set(processedRows.flatMap(row => Object.keys(row))));
       setUploadedColumns(columns);
-
-      const filteredRows = processedRows.map(row => {
-        const { 'DueBy Date': _, 'Resolved Date': __, ...rest } = row;
-        return rest;
-      });
-      setUploadedRows(filteredRows);
+      setUploadedRows(processedRows);
 
       const statusCounts = {};
       processedRows.forEach(row => {
         const status = row['Status'] || 'Unknown';
         statusCounts[status] = (statusCounts[status] || 0) + 1;
       });
-      setStatusSummary({ ...statusCounts, 'Delayed By': delayedCount });
+      setStatusSummary(statusCounts);
+
+      // ✅ Count SLA Violated True or True (case insensitive)
+      const violatedCount = processedRows.filter(row =>
+        row['Is SLA Violated'] &&
+        row['Is SLA Violated'].toString().toLowerCase() === 'true'
+      ).length;
+      setSlaViolatedCount(violatedCount);
 
       setMessage('Upload successful!');
     } catch (err) {
+      console.error(err);
       setMessage('Upload failed.');
     }
     setLoading(false);
@@ -152,6 +138,7 @@ function Uploadexcel() {
       setFiles(e.dataTransfer.files);
     }
   };
+
   const exportPDF = async () => {
     const jsPDFModule = await import('jspdf');
     const autoTableModule = await import('jspdf-autotable');
@@ -159,7 +146,6 @@ function Uploadexcel() {
     const autoTable = autoTableModule.default;
     const doc = new jsPDF();
 
-    // Get current date
     const currentDate = new Date();
     const formattedDate = currentDate.toLocaleDateString('en-US', {
       year: 'numeric',
@@ -181,10 +167,9 @@ function Uploadexcel() {
 
     toDataURL(report).then(dataUrl => {
       const pageWidth = doc.internal.pageSize.getWidth();
-      const pageHeight = doc.internal.pageSize.getHeight();
-      doc.addImage(dataUrl, 'PNG', 0, 0, pageWidth, pageHeight);
 
-      // Add Month and Year on the first page
+      doc.addImage(dataUrl, 'PNG', 0, 0, pageWidth, doc.internal.pageSize.getHeight());
+
       doc.setFontSize(40);
       doc.setTextColor(0, 0, 0);
       doc.setFont('helvetica', 'bold');
@@ -195,17 +180,12 @@ function Uploadexcel() {
       doc.setFontSize(22);
       doc.setTextColor('#667eea');
       doc.text('Just Uploaded Data Report', pageWidth / 2, 25, { align: 'center' });
-      doc.setDrawColor('#667eea');
-      doc.setLineWidth(1.5);
       doc.line(14, 30, pageWidth - 14, 30);
 
-      // Add report generation date
       doc.setFontSize(12);
       doc.setTextColor('#666');
-      doc.setFont('helvetica', 'normal');
       doc.text(`Report Generated: ${formattedDate}`, 14, 45);
 
-      // Add main table
       autoTable(doc, {
         head: [uploadedColumns],
         body: uploadedRows.map(row => uploadedColumns.map(col => row[col] || '-')),
@@ -217,9 +197,7 @@ function Uploadexcel() {
         tableLineWidth: 0.5,
       });
 
-      // Add Status Summary to PDF
       doc.setFontSize(16);
-      doc.setTextColor('#000');
       doc.text('Status Summary:', 14, doc.lastAutoTable.finalY + 15);
 
       const summaryData = Object.entries(statusSummary).map(([status, count]) => [status, count.toString()]);
@@ -234,21 +212,10 @@ function Uploadexcel() {
         tableLineWidth: 0.5,
       });
 
-      // Add Delayed By Summary
-      doc.setFontSize(16);
+      // ✅ Add SLA Violated Count to PDF
+      doc.setFontSize(14);
       doc.setTextColor('#000');
-      doc.text('SLA Summary:', 14, doc.lastAutoTable.finalY + 15);
-
-      autoTable(doc, {
-        startY: doc.lastAutoTable.finalY + 20,
-        head: [['Metric', 'Count']],
-        body: [['Delayed By', statusSummary['Delayed By'].toString()]],
-        styles: { fontSize: 10 },
-        headStyles: { fillColor: [102, 126, 234], textColor: '#fff', fontStyle: 'bold' },
-        alternateRowStyles: { fillColor: [240, 244, 255] },
-        tableLineColor: [102, 126, 234],
-        tableLineWidth: 0.5,
-      });
+      doc.text(`Total SLA Violated (true/True): ${slaViolatedCount}`, 14, doc.lastAutoTable.finalY + 20);
 
       doc.save('just_uploaded_report.pdf');
     });
@@ -263,7 +230,6 @@ function Uploadexcel() {
       </div>
 
       <div className="uploadexcel-card">
-        {/* --- Add Month & Year Selectors --- */}
         <div style={{ display: 'flex', gap: 16, marginBottom: 24, justifyContent: 'center' }}>
           <div>
             <label style={{ fontWeight: 600, marginRight: 8 }}>Month:</label>
@@ -276,7 +242,7 @@ function Uploadexcel() {
               {[
                 'January', 'February', 'March', 'April', 'May', 'June',
                 'July', 'August', 'September', 'October', 'November', 'December'
-              ].map((m, idx) => (
+              ].map(m => (
                 <option key={m} value={m}>{m}</option>
               ))}
             </select>
@@ -295,12 +261,8 @@ function Uploadexcel() {
             </select>
           </div>
         </div>
-        {/* --- End Month & Year Selectors --- */}
 
         <div className="uploadexcel-header">
-          <div className="uploadexcel-icon">
-            {/* SVG icon */}
-          </div>
           <h2>Upload Excel Files</h2>
           <p>Drag and drop your Excel files here or click to browse</p>
         </div>
@@ -322,7 +284,6 @@ function Uploadexcel() {
               id="file-input"
             />
             <label htmlFor="file-input" className="uploadexcel-label">
-              <div className="uploadexcel-upload-icon"></div>
               <span className="uploadexcel-label-text">
                 {files.length > 0 ? `${files.length} file(s) selected` : 'Choose files or drag here'}
               </span>
@@ -349,11 +310,7 @@ function Uploadexcel() {
                 <div className="uploadexcel-spinner"></div>
                 Uploading...
               </>
-            ) : (
-              <>
-                Upload Files
-              </>
-            )}
+            ) : 'Upload Files'}
           </button>
         </form>
 
@@ -376,15 +333,11 @@ function Uploadexcel() {
               >
                 Export CSV
               </CSVLink>
-              <button
-                className="uploadexcel-btn"
-                onClick={exportPDF}
-              >
+              <button className="uploadexcel-btn" onClick={exportPDF}>
                 Export PDF
               </button>
             </div>
 
-            {/* Table display */}
             <div style={{ overflowX: 'auto', maxHeight: 500, overflowY: 'auto', border: '1px solid #e5e7eb', borderRadius: 8 }}>
               <table className="uploadexcel-table" style={{ borderCollapse: 'collapse', width: '100%', fontSize: 13 }}>
                 <thead>
@@ -406,7 +359,6 @@ function Uploadexcel() {
               </table>
             </div>
 
-            {/* ✅ UI Status Summary Table */}
             {Object.keys(statusSummary).length > 0 && (
               <div style={{ marginTop: 40 }}>
                 <h3>Status Summary</h3>
@@ -426,27 +378,11 @@ function Uploadexcel() {
                     ))}
                   </tbody>
                 </table>
-              </div>
-            )}
 
-            {/* ✅ UI Delayed By Summary Table */}
-            {statusSummary['Delayed By'] > 0 && (
-              <div style={{ marginTop: 40 }}>
-                <h3>Delayed By Summary</h3>
-                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '1rem' }}>
-                  <thead>
-                    <tr style={{ background: '#667eea', color: '#fff' }}>
-                      <th style={{ padding: '10px', textAlign: 'left' }}>Metric</th>
-                      <th style={{ padding: '10px', textAlign: 'right' }}>Count</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr style={{ background: '#f3f4f6' }}>
-                      <td style={{ padding: '10px' }}>Delayed By</td>
-                      <td style={{ padding: '10px', textAlign: 'right' }}>{statusSummary['Delayed By']}</td>
-                    </tr>
-                  </tbody>
-                </table>
+                {/* ✅ SLA Violated Count Display */}
+                <div style={{ marginTop: 20, fontWeight: 'bold', fontSize: '1.1rem', color: '#333' }}>
+                  Total SLA Violated (true/True): {slaViolatedCount}
+                </div>
               </div>
             )}
           </div>
